@@ -1,0 +1,18 @@
+# 运行产物
+wol_config.json
+wol.log
+WOLSender.exe
+*.exe
+
+# 打包/构建
+build/
+dist/
+buildenv/
+*.spec.bak
+__pycache__/
+*.pyc
+
+# 旧备份与临时文件
+_old_backup/
+*.bak
+*.tmp

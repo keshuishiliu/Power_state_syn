@@ -1,0 +1,15 @@
+{
+  "autostart": false,
+  "delay_enabled": true,
+  "delay_seconds": 45,
+  "target_mac": "AA:BB:CC:DD:EE:FF",
+  "broadcast_ip": "255.255.255.255",
+  "port": 9,
+  "send_count": 3,
+  "retry_interval": 3,
+  "shutdown_link_enabled": false,
+  "shutdown_peer_ip": "",
+  "shutdown_port": 19009,
+  "shutdown_secret": "",
+  "shutdown_delay": 60
+}
