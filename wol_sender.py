@@ -18,6 +18,7 @@ import json
 import time
 import re
 import hmac
+import uuid
 import hashlib
 import socket
 import base64
@@ -43,6 +44,8 @@ def base_dir():
 
 CONFIG_PATH = os.path.join(base_dir(), "wol_config.json")
 LOG_PATH = os.path.join(base_dir(), "wol.log")
+SILENT_STAMP_PATH = os.path.join(base_dir(), "wol_last_silent.txt")  # 最近一次开机静默发送的时间戳
+SILENT_DEDUP_SECONDS = 600  # 双触发器(系统启动时 + 用户登录时)去重窗口：同一轮开机内只发一次 WOL
 
 DEFAULT_CONFIG = {
     "autostart": False,   # 开机自启: 登录后自动启动到托盘 (HKCU Run --tray)
@@ -56,7 +59,7 @@ DEFAULT_CONFIG = {
     "retry_interval": 3,  # 静默模式每次间隔(秒)
     # ---- 联动关机 ----
     "shutdown_link_enabled": False,
-    "shutdown_peer_ip": "",       # A 端填: B(接收端)的 IP
+    "shutdown_peer_ip": "",       # A 端可选兜底: B(接收端)的 IP（默认按 MAC 广播，不依赖 IP）
     "shutdown_port": 19009,       # A/B 两端必须一致
     "shutdown_secret": "",        # A/B 两端必须一致
     "shutdown_delay": 60,         # B 端收到信号后的关机延时(秒)
@@ -136,12 +139,44 @@ def _verify_signed(data, magic, secret):
     expect = hmac.new(str(secret).encode("utf-8"), magic, hashlib.sha256).digest()
     return hmac.compare_digest(expect, bytes(data[len(magic):]))
 
+MAC_LEN = 6
+
+def _make_signed_mac(magic, mac_bytes, secret):
+    """v2 签名包 = magic + 6 字节目标 MAC + HMAC(secret, magic+MAC)。
+    通过 UDP 广播发送，收包方按「目标 MAC 是否是本机」筛选，不依赖对方 IP（IP 变化也能送达）。"""
+    body = magic + bytes(mac_bytes)
+    sig = hmac.new(str(secret).encode("utf-8"), body, hashlib.sha256).digest()
+    return body + sig
+
+def _verify_signed_mac(data, magic, mac_bytes, secret):
+    if not secret or not isinstance(data, (bytes, bytearray)):
+        return False
+    if len(data) != len(magic) + MAC_LEN + 32:
+        return False
+    if bytes(data[:len(magic)]) != magic:
+        return False
+    mac = bytes(data[len(magic):len(magic) + MAC_LEN])
+    if mac != bytes(mac_bytes):
+        return False
+    expect = hmac.new(str(secret).encode("utf-8"), magic + mac, hashlib.sha256).digest()
+    return hmac.compare_digest(expect, bytes(data[len(magic) + MAC_LEN:]))
+
+def mac_to_text(mac_bytes):
+    return ":".join(f"{b:02X}" for b in bytes(mac_bytes))
+
 def make_shutdown_packet(secret):
-    """关机包 = 'WOLSHUT'(7字节) + HMAC-SHA256(secret, 'WOLSHUT')(32字节) = 39 字节"""
+    """旧版关机包 = 'WOLSHUT'(7字节) + HMAC-SHA256(secret, 'WOLSHUT')(32字节) = 39 字节"""
     return _make_signed(SHUTDOWN_MAGIC, secret)
 
 def verify_shutdown_packet(data, secret):
     return _verify_signed(data, SHUTDOWN_MAGIC, secret)
+
+def make_shutdown_packet_mac(mac_bytes, secret):
+    """v2 关机包 = 'WOLSHUT'(7) + 目标 MAC(6) + HMAC(secret, 'WOLSHUT'+MAC)(32) = 45 字节"""
+    return _make_signed_mac(SHUTDOWN_MAGIC, mac_bytes, secret)
+
+def verify_shutdown_packet_mac(data, mac_bytes, secret):
+    return _verify_signed_mac(data, SHUTDOWN_MAGIC, mac_bytes, secret)
 
 def make_ping_packet(secret):
     """连通测试请求包"""
@@ -150,12 +185,26 @@ def make_ping_packet(secret):
 def verify_ping_packet(data, secret):
     return _verify_signed(data, PING_MAGIC, secret)
 
+def make_ping_packet_mac(mac_bytes, secret):
+    """v2 连通测试请求包（带目标 MAC）"""
+    return _make_signed_mac(PING_MAGIC, mac_bytes, secret)
+
+def verify_ping_packet_mac(data, mac_bytes, secret):
+    return _verify_signed_mac(data, PING_MAGIC, mac_bytes, secret)
+
 def make_pong_packet(secret):
     """连通测试应答包"""
     return _make_signed(PONG_MAGIC, secret)
 
 def verify_pong_packet(data, secret):
     return _verify_signed(data, PONG_MAGIC, secret)
+
+def make_pong_packet_mac(mac_bytes, secret):
+    """v2 连通测试应答包（回显目标 MAC，A 端可确认回包来自目标机）"""
+    return _make_signed_mac(PONG_MAGIC, mac_bytes, secret)
+
+def verify_pong_packet_mac(data, mac_bytes, secret):
+    return _verify_signed_mac(data, PONG_MAGIC, mac_bytes, secret)
 
 def make_disabled_packet(secret):
     """B 端已收到但未启用联动时的应答包"""
@@ -164,47 +213,142 @@ def make_disabled_packet(secret):
 def verify_disabled_packet(data, secret):
     return _verify_signed(data, DISABLED_MAGIC, secret)
 
+def make_disabled_packet_mac(mac_bytes, secret):
+    return _make_signed_mac(DISABLED_MAGIC, mac_bytes, secret)
+
+def verify_disabled_packet_mac(data, mac_bytes, secret):
+    return _verify_signed_mac(data, DISABLED_MAGIC, mac_bytes, secret)
+
+_PLACEHOLDER_MAC = bytes.fromhex("AABBCCDDEEFF")
+
+def _target_mac_of(cfg):
+    """关机联动目标 MAC：复用模块二的 target_mac（= 接收端 B 的网卡 MAC）。
+    未填 / 非法 / 仍是默认占位 AA:BB:CC:DD:EE:FF 时返回 None。"""
+    try:
+        text = str(cfg.get("target_mac", "") or "").strip()
+        if not text:
+            return None
+        b = parse_mac(text)
+        if b == _PLACEHOLDER_MAC:
+            return None
+        return b
+    except Exception:
+        return None
+
+def _peer_ip_of(cfg):
+    return str(cfg.get("shutdown_peer_ip", "") or "").strip()
+
+def _broadcast_addr_of(cfg):
+    try:
+        addr = str(cfg.get("broadcast_ip", "") or "").strip()
+    except Exception:
+        addr = ""
+    return addr or "255.255.255.255"
+
+def _shutdown_port_of(cfg):
+    try:
+        return int(cfg.get("shutdown_port", SHUTDOWN_DEFAULT_PORT))
+    except Exception:
+        return SHUTDOWN_DEFAULT_PORT
+
+def local_macs():
+    """枚举本机网卡 MAC（6 字节列表），供接收端按 MAC 匹配广播包"""
+    macs = []
+    def _add(b):
+        try:
+            b = bytes(b)
+        except Exception:
+            return
+        if len(b) == 6 and b not in macs:
+            macs.append(b)
+    try:
+        node = int(uuid.getnode()).to_bytes(6, "big")
+        # uuid.getnode 取不到真实 MAC 时会伪造（组播位 0x01 置位），过滤掉
+        if not (node[0] & 0x01):
+            _add(node)
+    except Exception:
+        pass
+    try:
+        # 注意：getmac 在中文系统输出 GBK，这里按字节取（MAC 是 ASCII），避免解码异常
+        r = subprocess.run(["getmac", "/fo", "csv", "/nh"], capture_output=True, timeout=10)
+        for line in (r.stdout or b"").splitlines():
+            m = re.search(rb"([0-9A-Fa-f]{2}(?:[-:][0-9A-Fa-f]{2}){5})", line)
+            if m:
+                _add(bytes.fromhex(m.group(1).decode("ascii").replace("-", "").replace(":", "")))
+    except Exception:
+        pass
+    return macs
+
 
 def probe_peer(cfg, attempts=3, timeout=1.5):
-    """测试到 B 端监听服务的 UDP 连通性: 发 PING 等 PONG。返回 (ok, detail)"""
+    """测试到 B 端监听服务的 UDP 连通性: 发 PING 等 PONG。返回 (ok, detail)
+    与关机信号同一路径：有目标 MAC 时按 MAC 广播(填了对方 IP 则同时单播)，否则旧版按 IP 单播。"""
     secret = str(cfg.get("shutdown_secret", "") or "").strip()
-    peer = str(cfg.get("shutdown_peer_ip", "") or "").strip()
-    try:
-        port = int(cfg.get("shutdown_port", SHUTDOWN_DEFAULT_PORT))
-    except Exception:
-        port = SHUTDOWN_DEFAULT_PORT
-    if not secret or not peer:
-        msg = "请先填写「对方 IP」和「密钥」"
+    peer = _peer_ip_of(cfg)
+    port = _shutdown_port_of(cfg)
+    bcast = _broadcast_addr_of(cfg)
+    mac = _target_mac_of(cfg)
+    if not secret or (mac is None and not peer):
+        msg = "请先填写「密钥」和「目标 MAC」（或「对方 IP」）"
         log(f"连通测试失败: {msg}")
         return False, msg
-    pkt = make_ping_packet(secret)
+    if mac is not None:
+        pkt = make_ping_packet_mac(mac, secret)
+        dests = [(bcast, port)]
+        if peer:
+            dests.append((peer, port))
+        desc = f"MAC {mac_to_text(mac)}"
+    else:
+        pkt = make_ping_packet(secret)
+        dests = [(peer, port)]
+        desc = f"{peer}:{port}"
     total = max(1, int(attempts))
+    window = max(0.2, float(timeout))
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.settimeout(max(0.2, float(timeout)))
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            except Exception:
+                pass
             for i in range(total):
                 t0 = time.time()
-                try:
-                    s.sendto(pkt, (peer, port))
-                    data, addr = s.recvfrom(2048)
-                except socket.timeout:
-                    log(f"连通测试第{i+1}次: 超时 {peer}:{port}")
-                    continue
-                except Exception as e:
-                    log(f"连通测试第{i+1}次发送失败: {e}")
-                    continue
-                if verify_pong_packet(data, secret):
-                    ms = max(1, int((time.time() - t0) * 1000))
-                    msg = f"连通正常: {peer}:{port} 回复 ({ms} ms)"
-                    log("连通测试通过: " + msg)
-                    return True, msg
-                if verify_disabled_packet(data, secret):
-                    msg = f"已连到对方 {peer}:{port}，但对方未启用「启用关机联动」"
-                    log("连通测试: " + msg)
-                    return False, msg
-                log(f"连通测试第{i+1}次: 收到非预期回复 来自 {addr[0]}:{addr[1]}")
-        msg = (f"连通失败: {peer}:{port} 无有效回复。"
-               f"请检查: B 端监听服务是否运行 / 防火墙放行 UDP {port} / 两端密钥一致")
+                for d in dests:
+                    try:
+                        s.sendto(pkt, d)
+                    except Exception as e:
+                        log(f"连通测试第{i+1}次发送失败({d[0]}:{d[1]}): {e}")
+                deadline = t0 + window
+                while True:
+                    remain = deadline - time.time()
+                    if remain <= 0:
+                        break
+                    s.settimeout(max(0.15, remain))
+                    try:
+                        data, addr = s.recvfrom(2048)
+                    except socket.timeout:
+                        break
+                    except OSError:
+                        break
+                    if mac is not None and verify_pong_packet_mac(data, mac, secret):
+                        ms = max(1, int((time.time() - t0) * 1000))
+                        msg = f"连通正常: 目标 {desc} 回复 ({ms} ms，来自 {addr[0]}:{addr[1]})"
+                        log("连通测试通过: " + msg)
+                        return True, msg
+                    if verify_pong_packet(data, secret):
+                        ms = max(1, int((time.time() - t0) * 1000))
+                        msg = f"连通正常: {addr[0]}:{addr[1]} 回复 ({ms} ms)"
+                        log("连通测试通过: " + msg)
+                        return True, msg
+                    disabled = ((mac is not None and verify_disabled_packet_mac(data, mac, secret))
+                                or verify_disabled_packet(data, secret))
+                    if disabled:
+                        msg = f"已连到对方 {addr[0]}:{addr[1]}，但对方未启用「启用关机联动」"
+                        log("连通测试: " + msg)
+                        return False, msg
+                    log(f"连通测试第{i+1}次: 收到非预期回复 来自 {addr[0]}:{addr[1]}")
+                log(f"连通测试第{i+1}次: 超时（目标 {desc}）")
+        msg = (f"连通失败: 目标 {desc} 无有效回复。"
+               f"请检查: B 端监听服务是否运行 / 防火墙放行 UDP {port} / 两端密钥一致 / 同一局域网")
         log("连通测试失败: " + msg)
         return False, msg
     except Exception as e:
@@ -214,27 +358,54 @@ def probe_peer(cfg, attempts=3, timeout=1.5):
 
 
 def send_shutdown_signal(cfg, attempts=3):
-    """A 端向 B 端发关机信号(UDP 单播, 连发 attempts 次)"""
+    """A 端向 B 端发关机信号。
+    优先「按 MAC 广播」：UDP 广播(广播地址:端口) 带 6 字节目标 MAC，不依赖对方 IP；
+    填了「对方 IP」时同时向该 IP 单播同一包兜底；无可用的目标 MAC 时退回旧版按 IP 单播。"""
     secret = str(cfg.get("shutdown_secret", "") or "").strip()
-    peer = str(cfg.get("shutdown_peer_ip", "") or "").strip()
-    try:
-        port = int(cfg.get("shutdown_port", SHUTDOWN_DEFAULT_PORT))
-    except Exception:
-        port = SHUTDOWN_DEFAULT_PORT
-    if not secret or not peer:
-        log("关机信号未发送: 缺少对方 IP 或密钥")
+    peer = _peer_ip_of(cfg)
+    port = _shutdown_port_of(cfg)
+    bcast = _broadcast_addr_of(cfg)
+    mac = _target_mac_of(cfg)
+    if not secret or (mac is None and not peer):
+        log("关机信号未发送: 缺少密钥，且既没有可用的目标 MAC 也没有对方 IP")
         return False
-    pkt = make_shutdown_packet(secret)
+    total = max(1, int(attempts))
     sent = 0
-    for _ in range(attempts):
+    for _ in range(total):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.sendto(pkt, (peer, port))
-            sent += 1
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                except Exception:
+                    pass
+                if mac is not None:
+                    pkt = make_shutdown_packet_mac(mac, secret)
+                    ok_one = False
+                    try:
+                        s.sendto(pkt, (bcast, port))
+                        ok_one = True
+                    except Exception as e:
+                        log(f"关机信号广播发送失败: {e}")
+                    if peer:
+                        try:
+                            s.sendto(pkt, (peer, port))
+                            ok_one = True
+                        except Exception as e:
+                            log(f"关机信号单播兜底失败: {e}")
+                    if ok_one:
+                        sent += 1
+                else:
+                    pkt = make_shutdown_packet(secret)
+                    s.sendto(pkt, (peer, port))
+                    sent += 1
         except Exception as e:
             log(f"关机信号发送失败: {e}")
     ok = sent > 0
-    log(f"关机信号{'已发送' if ok else '发送失败'}: {peer}:{port} x{sent}")
+    if mac is not None:
+        target = f"MAC {mac_to_text(mac)}（广播 {bcast}:{port}" + (f"，单播 {peer}:{port}" if peer else "") + "）"
+    else:
+        target = f"{peer}:{port}（IP 单播）"
+    log(f"关机信号{'已发送' if ok else '发送失败'}: 目标 {target} x{sent}")
     return ok
 
 _wevtapi = None
@@ -432,17 +603,20 @@ def set_boot_wol(enable):
                 "try {\n"
                 f"$action = New-ScheduledTaskAction -Execute '{ex}' -Argument '{arg}'\n"
                 "$trigger = New-ScheduledTaskTrigger -AtStartup\n"
+                "$trigger2 = New-ScheduledTaskTrigger -AtLogOn\n"
+                "$triggers = @($trigger, $trigger2)\n"
+                "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries\n"
                 "$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' "
                 "-LogonType ServiceAccount -RunLevel Highest\n"
                 f"Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action "
-                "-Trigger $trigger -Principal $principal -Force | Out-Null\n"
+                "-Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null\n"
                 "Write-Output 'OK'\n"
                 "} catch { Write-Output ('ERR:' + $_.Exception.Message) }\n"
             )
             ok, out, err = run_powershell(ps_task)
             if not (ok and "OK" in out):
                 return False, "注册失败(开机任务): " + (out or err).strip()
-            return True, "已开启开机发送 WOL（系统开机后自动发送）"
+            return True, "已开启开机发送 WOL（系统开机 / 用户登录时自动发送）"
         else:
             ps_task = (
                 "$ErrorActionPreference = 'Stop'\n"
@@ -581,18 +755,21 @@ def _watch_on_shutdown():
     send_shutdown_signal(cfg)
 
 def _listen_main_loop(stop_event):
-    """B 端监听 UDP:收到有效关机包 -> 本机关机"""
+    """B 端监听 UDP:收到有效关机包 -> 本机关机。
+    兼容两种包：v2 = magic + 目标 MAC(6) + HMAC（按 MAC 匹配本机，可广播送达，不依赖 IP）；
+    v1 = magic + HMAC（旧版按 IP 单播）。"""
     cfg = load_config()
-    try:
-        port = int(cfg.get("shutdown_port", SHUTDOWN_DEFAULT_PORT))
-    except Exception:
-        port = SHUTDOWN_DEFAULT_PORT
+    port = _shutdown_port_of(cfg)
+    macs = local_macs()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("0.0.0.0", port))
         sock.settimeout(1.0)
-        log(f"关机监听服务已就绪, UDP 端口 {port}")
+        if macs:
+            log(f"关机监听服务已就绪, UDP 端口 {port}, 本机 MAC: {', '.join(mac_to_text(m) for m in macs)}")
+        else:
+            log(f"关机监听服务已就绪, UDP 端口 {port}（未能枚举本机 MAC，只能接收旧版按 IP 的包）")
         last_trigger = 0.0
         while not stop_event.is_set():
             try:
@@ -603,27 +780,52 @@ def _listen_main_loop(stop_event):
                 break
             cfg = load_config()
             secret = str(cfg.get("shutdown_secret", ""))
+            enabled = bool(cfg.get("shutdown_link_enabled"))
             # 先处理连通测试包（无论联动是否启用都回复，便于定位问题）
+            ping_mac = None
+            for m in macs:
+                if verify_ping_packet_mac(data, m, secret):
+                    ping_mac = m
+                    break
+            if ping_mac is not None:
+                if enabled:
+                    sock.sendto(make_pong_packet_mac(ping_mac, secret), addr)
+                    log(f"收到连通测试包(按MAC), 已回复 {addr[0]}:{addr[1]}")
+                else:
+                    sock.sendto(make_disabled_packet_mac(ping_mac, secret), addr)
+                    log(f"收到连通测试包(按MAC)但联动未启用, 已回复(未启用) {addr[0]}:{addr[1]}")
+                continue
             if verify_ping_packet(data, secret):
-                if bool(cfg.get("shutdown_link_enabled")):
+                if enabled:
                     sock.sendto(make_pong_packet(secret), addr)
                     log(f"收到连通测试包, 已回复 {addr[0]}:{addr[1]}")
                 else:
                     sock.sendto(make_disabled_packet(secret), addr)
                     log(f"收到连通测试包但联动未启用, 已回复(未启用) {addr[0]}:{addr[1]}")
                 continue
-            if not bool(cfg.get("shutdown_link_enabled")):
-                log(f"收到关机包但联动未启用,忽略 {addr[0]}")
+            # 关机包：v2 按目标 MAC 匹配（广播可达），v1 旧版兼容
+            shut_mac = None
+            for m in macs:
+                if verify_shutdown_packet_mac(data, m, secret):
+                    shut_mac = m
+                    break
+            legacy_ok = verify_shutdown_packet(data, secret)
+            if not enabled:
+                if shut_mac is not None or legacy_ok:
+                    log(f"收到关机包但联动未启用,忽略 {addr[0]}")
                 continue
-            if not verify_shutdown_packet(data, secret):
-                log(f"收到无效关机包,忽略 {addr[0]}:{addr[1]}")
+            if shut_mac is None and not legacy_ok:
+                log(f"收到无效关机包(密钥不符或非本机目标),忽略 {addr[0]}:{addr[1]}")
                 continue
             now = time.time()
             if now - last_trigger < 120:
                 log(f"重复关机信号,忽略 {addr[0]}")
                 continue
             last_trigger = now
-            log(f"收到有效关机信号 来自 {addr[0]}:{addr[1]}")
+            if shut_mac is not None:
+                log(f"收到有效关机信号(目标 MAC {mac_to_text(shut_mac)}) 来自 {addr[0]}:{addr[1]}")
+            else:
+                log(f"收到有效关机信号(旧版按IP) 来自 {addr[0]}:{addr[1]}")
             local_shutdown(cfg)
     finally:
         try:
@@ -775,6 +977,17 @@ def do_silent(on_log=None):
     if not cfg.get("boot_wol", False):
         emit("开机发送 WOL 未启用，跳过（--silent）")
         return True
+    # 任务双触发器（系统启动时 + 用户登录时）：同一轮开机内只发送一次，避免登录时重复发 WOL
+    now_ts = time.time()
+    prev_ts = 0.0
+    try:
+        with open(SILENT_STAMP_PATH, "r", encoding="utf-8") as f:
+            prev_ts = float((f.read() or "0").strip() or 0)
+    except Exception:
+        prev_ts = 0.0
+    if prev_ts and (now_ts - prev_ts) < SILENT_DEDUP_SECONDS:
+        emit(f"本轮已发送过 WOL（{int(now_ts - prev_ts)} 秒前），跳过本次触发（登录补发去重）")
+        return True
     if cfg.get("delay_enabled"):
         try:
             d = int(cfg.get("delay_seconds", 45))
@@ -795,6 +1008,11 @@ def do_silent(on_log=None):
             emit(f"已发送 WOL 包({n}字节) 第{i+1}/{count}次 -> {ip}:{port}")
             if i < count - 1:
                 time.sleep(max(0, interval))
+        try:
+            with open(SILENT_STAMP_PATH, "w", encoding="utf-8") as f:
+                f.write(str(time.time()))
+        except Exception:
+            pass
         return True
     except Exception as e:
         emit(f"静默发送失败: {e}")
@@ -837,6 +1055,27 @@ def selftest():
     assert verify_pong_packet(pong, "s3cret") and not verify_pong_packet(ping, "s3cret")
     assert verify_disabled_packet(dis, "s3cret") and not verify_disabled_packet(pong, "s3cret")
     assert not verify_shutdown_packet(ping, "s3cret") and not verify_ping_packet(sp, "s3cret")
+    # v2 包（带 6 字节目标 MAC）：magic(7)+MAC(6)+HMAC(32)=45 字节；只接受 MAC 匹配且密钥正确的包
+    m1 = parse_mac("B0:82:E2:A4:A5:70")
+    m2 = parse_mac("34:5A:60:AF:1F:DF")
+    sp2 = make_shutdown_packet_mac(m1, "s3cret")
+    assert len(sp2) == len(SHUTDOWN_MAGIC) + 6 + 32 == 45, len(sp2)
+    assert verify_shutdown_packet_mac(sp2, m1, "s3cret")
+    assert not verify_shutdown_packet_mac(sp2, m2, "s3cret")      # 非本机 MAC 拒绝
+    assert not verify_shutdown_packet_mac(sp2, m1, "wrong")      # 密钥不符拒绝
+    assert not verify_shutdown_packet(sp2, "s3cret")             # v2 不能被旧版校验接受
+    assert not verify_shutdown_packet_mac(sp, m1, "s3cret")      # v1 不能被 v2 校验接受
+    ping2 = make_ping_packet_mac(m1, "s3cret")
+    pong2 = make_pong_packet_mac(m1, "s3cret")
+    dis2 = make_disabled_packet_mac(m1, "s3cret")
+    assert len(ping2) == 45 and verify_ping_packet_mac(ping2, m1, "s3cret")
+    assert verify_pong_packet_mac(pong2, m1, "s3cret") and not verify_pong_packet_mac(pong2, m2, "s3cret")
+    assert verify_disabled_packet_mac(dis2, m1, "s3cret") and not verify_disabled_packet_mac(pong2, m1, "s3cret")
+    assert not verify_shutdown_packet_mac(ping2, m1, "s3cret") and not verify_ping_packet_mac(sp2, m1, "s3cret")
+    # 目标 MAC 解析辅助（默认占位 MAC 视为未配置）
+    assert _target_mac_of({"target_mac": "AA:BB:CC:DD:EE:FF"}) is None
+    assert _target_mac_of({"target_mac": "B0:82:E2:A4:A5:70"}) == m1
+    assert mac_to_text(m1) == "B0:82:E2:A4:A5:70"
     log("SELFTEST_OK")
     print("SELFTEST_OK")
     return True
@@ -1235,8 +1474,8 @@ def build_gui(hidden=False, boot_send=True):
         """手动「关机」按钮：立即向对方(B)发一次签名关机信号"""
         persist()
         c = load_config()
-        if not str(c.get("shutdown_peer_ip", "")).strip():
-            messagebox.showerror("缺少配置", "请先填写「对方 IP」= 接收端(B) 的 IP，再发送关机信号。")
+        if _target_mac_of(c) is None and not _peer_ip_of(c):
+            messagebox.showerror("缺少配置", "请先填写「目标 MAC」（模块二）= 接收端(B) 的网卡 MAC，或填写「对方 IP」兜底，再发送关机信号。")
             return
         if not str(c.get("shutdown_secret", "")).strip():
             messagebox.showerror("缺少配置", "请先填写「密钥」（发送端和接收端必须一致）。")
@@ -1245,8 +1484,14 @@ def build_gui(hidden=False, boot_send=True):
 
         def worker():
             ok = send_shutdown_signal(c)
-            msg = (f"已发送关机信号 -> {c.get('shutdown_peer_ip')}:{c.get('shutdown_port')}（B 在线则进入延时关机）"
-                   if ok else "关机信号发送失败（详见 wol.log）")
+            if ok:
+                mac_b = _target_mac_of(c)
+                if mac_b is not None:
+                    msg = f"已发送关机信号（目标 MAC {mac_to_text(mac_b)}，广播送达；B 在线则进入延时关机）"
+                else:
+                    msg = f"已发送关机信号 -> {c.get('shutdown_peer_ip')}:{c.get('shutdown_port')}（B 在线则进入延时关机）"
+            else:
+                msg = "关机信号发送失败（详见 wol.log）"
             log("手动关机: " + msg)
 
             def finish():
@@ -1310,8 +1555,8 @@ def build_gui(hidden=False, boot_send=True):
         if not str(c.get("shutdown_secret", "")).strip():
             messagebox.showerror("缺少配置", "请先填写「密钥」，发送端和接收端必须填相同内容。")
             return
-        if kind == "watch" and not str(c.get("shutdown_peer_ip", "")).strip():
-            messagebox.showerror("缺少配置", "发送端(A)需要填写「对方 IP」= 接收端(B)的 IP。")
+        if kind == "watch" and _target_mac_of(c) is None and not _peer_ip_of(c):
+            messagebox.showerror("缺少配置", "发送端(A)需要填写「目标 MAC」= 接收端(B)的网卡 MAC（模块二），或填写「对方 IP」兜底。")
             return
         if is_admin():
             ok, msg = install_shutdown_service(kind)
@@ -1344,8 +1589,8 @@ def build_gui(hidden=False, boot_send=True):
     def on_test_connect():
         persist()
         c = load_config()
-        if not str(c.get("shutdown_peer_ip", "")).strip():
-            messagebox.showerror("缺少配置", "请先填写「对方 IP」= 接收端(B)的 IP，再测试连通。")
+        if _target_mac_of(c) is None and not _peer_ip_of(c):
+            messagebox.showerror("缺少配置", "请先填写「目标 MAC」（模块二）= 接收端(B)的网卡 MAC，或填写「对方 IP」，再测试连通。")
             return
         if not str(c.get("shutdown_secret", "")).strip():
             messagebox.showerror("缺少配置", "请先填写「密钥」（发送端和接收端必须一致）。")
@@ -1376,7 +1621,7 @@ def build_gui(hidden=False, boot_send=True):
     # 模块 2：开机发送 WOL（独立开关 + 延时 + 目标信息 + 立即发送按钮）
     box = ttk.LabelFrame(main, text="开机发送 WOL", padding=10)
     box.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-    ttk.Checkbutton(box, text="系统开机时自动发送 WOL（无需登录，SYSTEM 静默执行）",
+    ttk.Checkbutton(box, text="系统开机 / 用户登录时自动发送 WOL（SYSTEM 静默执行，兼容快速启动）",
                     variable=v_boot, command=on_boot)\
         .grid(row=0, column=0, columnspan=3, sticky="w")
     ttk.Checkbutton(box, text="开机后延时", variable=v_delay, command=persist)\
@@ -1404,7 +1649,7 @@ def build_gui(hidden=False, boot_send=True):
     ttk.Checkbutton(sbox, text="启用关机联动", variable=v_slink, command=persist)\
         .grid(row=0, column=0, columnspan=4, sticky="w")
 
-    ttk.Label(sbox, text="对方 IP").grid(row=1, column=0, sticky="w", pady=2)
+    ttk.Label(sbox, text="对方 IP(可选)").grid(row=1, column=0, sticky="w", pady=2)
     ttk.Entry(sbox, textvariable=v_speer, width=16).grid(row=1, column=1, padx=(2, 8), pady=2)
     ttk.Label(sbox, text="端口").grid(row=1, column=2, sticky="w")
     ttk.Entry(sbox, textvariable=v_sport, width=6).grid(row=1, column=3, sticky="w", pady=2)
@@ -1436,7 +1681,7 @@ def build_gui(hidden=False, boot_send=True):
     ttk.Label(sleft, textvariable=role, foreground="#0a6")\
         .grid(row=0, column=0, sticky="w")
     ttk.Label(sleft,
-              text="A(先关机那台)填对方IP=B的IP；B(跟着关那台)只填端口/密钥/延时；两端密钥和端口必须一致",
+              text="A(先关机那台)用上方「目标 MAC」定位 B（按 MAC 广播，IP 变了也能用；对方 IP 可选仅作兜底）；B 只填端口/密钥/延时；两端密钥和端口必须一致",
               foreground="#888", wraplength=400, justify="left")\
         .grid(row=1, column=0, sticky="w", pady=(2, 0))
     ttk.Button(sbottom, text="关机", command=on_shutdown_peer, width=10)\

@@ -1,6 +1,7 @@
 # 运行产物
 wol_config.json
 wol.log
+wol_last_silent.txt
 WOLSender.exe
 *.exe
 
