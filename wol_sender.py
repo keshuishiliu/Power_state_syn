@@ -59,6 +59,7 @@ DEFAULT_CONFIG = {
     "retry_interval": 3,  # 静默模式每次间隔(秒)
     # ---- 联动关机 ----
     "shutdown_link_enabled": False,
+    "shutdown_target_mac": "",    # A 端联动关机目标 MAC: 接收端 B 的网卡 MAC（与 WOL 的 target_mac 独立）
     "shutdown_peer_ip": "",       # A 端可选兜底: B(接收端)的 IP（默认按 MAC 广播，不依赖 IP）
     "shutdown_port": 19009,       # A/B 两端必须一致
     "shutdown_secret": "",        # A/B 两端必须一致
@@ -222,10 +223,24 @@ def verify_disabled_packet_mac(data, mac_bytes, secret):
 _PLACEHOLDER_MAC = bytes.fromhex("AABBCCDDEEFF")
 
 def _target_mac_of(cfg):
-    """关机联动目标 MAC：复用模块二的 target_mac（= 接收端 B 的网卡 MAC）。
+    """WOL 唤醒目标 MAC（模块二 target_mac）：仅用于 WOL 唤醒。
     未填 / 非法 / 仍是默认占位 AA:BB:CC:DD:EE:FF 时返回 None。"""
     try:
         text = str(cfg.get("target_mac", "") or "").strip()
+        if not text:
+            return None
+        b = parse_mac(text)
+        if b == _PLACEHOLDER_MAC:
+            return None
+        return b
+    except Exception:
+        return None
+
+def _shutdown_mac_of(cfg):
+    """关机联动目标 MAC：独立字段 shutdown_target_mac（= 接收端 B 的网卡 MAC），与 WOL 的 target_mac 分开。
+    未填 / 非法 / 仍是默认占位 AA:BB:CC:DD:EE:FF 时返回 None。"""
+    try:
+        text = str(cfg.get("shutdown_target_mac", "") or "").strip()
         if not text:
             return None
         b = parse_mac(text)
@@ -287,9 +302,9 @@ def probe_peer(cfg, attempts=3, timeout=1.5):
     peer = _peer_ip_of(cfg)
     port = _shutdown_port_of(cfg)
     bcast = _broadcast_addr_of(cfg)
-    mac = _target_mac_of(cfg)
+    mac = _shutdown_mac_of(cfg)
     if not secret or (mac is None and not peer):
-        msg = "请先填写「密钥」和「目标 MAC」（或「对方 IP」）"
+        msg = "请先填写「密钥」和「联动目标 MAC(B)」（或「对方 IP」）"
         log(f"连通测试失败: {msg}")
         return False, msg
     if mac is not None:
@@ -365,9 +380,9 @@ def send_shutdown_signal(cfg, attempts=3):
     peer = _peer_ip_of(cfg)
     port = _shutdown_port_of(cfg)
     bcast = _broadcast_addr_of(cfg)
-    mac = _target_mac_of(cfg)
+    mac = _shutdown_mac_of(cfg)
     if not secret or (mac is None and not peer):
-        log("关机信号未发送: 缺少密钥，且既没有可用的目标 MAC 也没有对方 IP")
+        log("关机信号未发送: 缺少密钥，且既没有可用的目标 MAC(B) 也没有对方 IP")
         return False
     total = max(1, int(attempts))
     sent = 0
@@ -504,7 +519,9 @@ def run_powershell(script):
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
         cmd = ["powershell", "-NoProfile", "-NonInteractive",
                "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                           encoding=("mbcs" if os.name == "nt" else "utf-8"),
+                           errors="replace")
         return r.returncode == 0, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as e:
         return False, "", str(e)
@@ -963,6 +980,39 @@ def query_shutdown_services():
         "listen": res.get(SHUTDOWN_SERVICE_LISTEN, "Missing"),
     }
 
+def start_shutdown_services():
+    """启动已登记但处于停止状态的联动服务（不重新安装、不改服务登记与配置）。需管理员权限"""
+    if not is_admin():
+        return False, "需要管理员权限"
+    ps = (
+        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "foreach ($n in @('WOLShutdownWatch','WOLShutdownListener')) {\n"
+        "  $s = Get-Service -Name $n -ErrorAction SilentlyContinue\n"
+        "  if ($s -and $s.Status -ne 'Running') { Start-Service -Name $n -ErrorAction SilentlyContinue }\n"
+        "}\n"
+        "Start-Sleep -Milliseconds 600\n"
+        "foreach ($n in @('WOLShutdownWatch','WOLShutdownListener')) {\n"
+        "  $s = Get-Service -Name $n -ErrorAction SilentlyContinue\n"
+        "  if ($s) { Write-Output ($n + ':' + $s.Status) }\n"
+        "}\n"
+        "Write-Output 'DONE'\n"
+    )
+    ok, out, err = run_powershell(ps)
+    text = out or ""
+    states = {}
+    for line in text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            states[k.strip()] = v.strip()
+    labels = ((SHUTDOWN_SERVICE_WATCH, "发送端(A)"), (SHUTDOWN_SERVICE_LISTEN, "接收端(B)"))
+    running = [label for name, label in labels if states.get(name, "").lower() == "running"]
+    not_running = [name for name, st in states.items() if st.lower() != "running"]
+    if "DONE" in text and not not_running:
+        if running:
+            return True, "已启动联动服务: " + "、".join(running)
+        return True, "没有需要启动的联动服务（均未安装或已在运行）"
+    return False, "启动联动服务失败: " + (text or err or "").strip()[:200]
+
 # ---------- 运行模式 ----------
 def do_silent(on_log=None):
     """开机静默模式：可选延时后发送多次，不弹窗。on_log(str) 可选回调（托盘模式刷新状态用）"""
@@ -1072,9 +1122,14 @@ def selftest():
     assert verify_pong_packet_mac(pong2, m1, "s3cret") and not verify_pong_packet_mac(pong2, m2, "s3cret")
     assert verify_disabled_packet_mac(dis2, m1, "s3cret") and not verify_disabled_packet_mac(pong2, m1, "s3cret")
     assert not verify_shutdown_packet_mac(ping2, m1, "s3cret") and not verify_ping_packet_mac(sp2, m1, "s3cret")
-    # 目标 MAC 解析辅助（默认占位 MAC 视为未配置）
+    # 目标 MAC 解析辅助（默认占位 MAC 视为未配置）；WOL 的 target_mac 与联动的 shutdown_target_mac 是两个独立字段
     assert _target_mac_of({"target_mac": "AA:BB:CC:DD:EE:FF"}) is None
     assert _target_mac_of({"target_mac": "B0:82:E2:A4:A5:70"}) == m1
+    assert _shutdown_mac_of({"shutdown_target_mac": ""}) is None
+    assert _shutdown_mac_of({"shutdown_target_mac": "AA:BB:CC:DD:EE:FF"}) is None
+    assert _shutdown_mac_of({"shutdown_target_mac": "B0:82:E2:A4:A5:70"}) == m1
+    assert _shutdown_mac_of({"target_mac": "B0:82:E2:A4:A5:70"}) is None, "联动 MAC 不得回退到 WOL 的 target_mac"
+    assert _target_mac_of({"shutdown_target_mac": "B0:82:E2:A4:A5:70"}) is None, "WOL MAC 不得读取联动字段"
     assert mac_to_text(m1) == "B0:82:E2:A4:A5:70"
     log("SELFTEST_OK")
     print("SELFTEST_OK")
@@ -1325,6 +1380,7 @@ def build_gui(hidden=False, boot_send=True):
     status = tk.StringVar(value="就绪")
     # 联动关机配置
     v_slink = tk.BooleanVar(value=bool(cfg.get("shutdown_link_enabled", False)))
+    v_smac = tk.StringVar(value=str(cfg.get("shutdown_target_mac", "")))
     v_speer = tk.StringVar(value=str(cfg.get("shutdown_peer_ip", "")))
     v_sport = tk.StringVar(value=str(cfg.get("shutdown_port", SHUTDOWN_DEFAULT_PORT)))
     v_ssecret = tk.StringVar(value=str(cfg.get("shutdown_secret", "")))
@@ -1341,6 +1397,7 @@ def build_gui(hidden=False, boot_send=True):
             "broadcast_ip": v_ip.get().strip(),
             "port": v_port.get().strip(),
             "shutdown_link_enabled": bool(v_slink.get()),
+            "shutdown_target_mac": v_smac.get().strip(),
             "shutdown_peer_ip": v_speer.get().strip(),
             "shutdown_secret": v_ssecret.get().strip(),
         })
@@ -1474,8 +1531,8 @@ def build_gui(hidden=False, boot_send=True):
         """手动「关机」按钮：立即向对方(B)发一次签名关机信号"""
         persist()
         c = load_config()
-        if _target_mac_of(c) is None and not _peer_ip_of(c):
-            messagebox.showerror("缺少配置", "请先填写「目标 MAC」（模块二）= 接收端(B) 的网卡 MAC，或填写「对方 IP」兜底，再发送关机信号。")
+        if _shutdown_mac_of(c) is None and not _peer_ip_of(c):
+            messagebox.showerror("缺少配置", "请先填写「联动目标 MAC(B)」（关机联动模块）= 接收端(B) 的网卡 MAC，或填写「对方 IP」兜底，再发送关机信号。")
             return
         if not str(c.get("shutdown_secret", "")).strip():
             messagebox.showerror("缺少配置", "请先填写「密钥」（发送端和接收端必须一致）。")
@@ -1485,9 +1542,9 @@ def build_gui(hidden=False, boot_send=True):
         def worker():
             ok = send_shutdown_signal(c)
             if ok:
-                mac_b = _target_mac_of(c)
+                mac_b = _shutdown_mac_of(c)
                 if mac_b is not None:
-                    msg = f"已发送关机信号（目标 MAC {mac_to_text(mac_b)}，广播送达；B 在线则进入延时关机）"
+                    msg = f"已发送关机信号（联动目标 MAC {mac_to_text(mac_b)}，广播送达；B 在线则进入延时关机）"
                 else:
                     msg = f"已发送关机信号 -> {c.get('shutdown_peer_ip')}:{c.get('shutdown_port')}（B 在线则进入延时关机）"
             else:
@@ -1520,6 +1577,54 @@ def build_gui(hidden=False, boot_send=True):
         elif l == "stopped":
             parts.append("接收端(B,已停止)")
         role.set("本机角色: " + ("、".join(parts) if parts else "未安装"))
+
+    def auto_resume_services():
+        """启动时若发现联动服务已登记但被停止（上次「退出程序」时停过），自动拉起。
+        非管理员时通过 UAC 提权启动；--tray 登录自启(hidden)不主动弹 UAC，避免登录时打扰。"""
+        try:
+            info = query_shutdown_services()
+        except Exception:
+            return
+        stopped = [k for k in ("watch", "listen") if str(info.get(k, "")).lower() == "stopped"]
+        if not stopped:
+            return
+
+        def _wait_resumed(tries=40):
+            try:
+                inf = query_shutdown_services()
+            except Exception:
+                inf = {}
+            left = [k for k in stopped if str(inf.get(k, "")).lower() == "stopped"]
+            if not left:
+                refresh_role()
+                names = [("发送端(A)" if k == "watch" else "接收端(B)")
+                         for k in stopped if str(inf.get(k, "")).lower() == "running"]
+                if names:
+                    msg = "已自动启动联动服务: " + "、".join(names)
+                    status.set(msg)
+                    log(msg)
+                return
+            if tries > 0:
+                root.after(800, lambda: _wait_resumed(tries - 1))
+            else:
+                refresh_role()
+                status.set("联动服务未能自动启动，请重新点对应角色按钮或重启系统")
+                log("启动时自动启动联动服务超时: " + ",".join(left))
+
+        if is_admin():
+            ok, msg = start_shutdown_services()
+            log("启动时自动启动联动服务: " + msg)
+            root.after(500, _wait_resumed)
+            return
+        if hidden:
+            log("检测到联动服务已停止（托盘自启不弹 UAC）；打开主界面时会自动拉起")
+            return
+        status.set("检测到联动服务已停止，正在请求管理员权限以自动启动…")
+        if run_elevated("--start-shutdown-services"):
+            root.after(1500, _wait_resumed)
+        else:
+            status.set("联动服务未启动（请求管理员权限失败），请右键以管理员身份运行或重启系统")
+            log("启动时自动启动联动服务: 请求提权失败")
 
     def wait_install_state(kind, tries=15):
         info = query_shutdown_services()
@@ -1555,8 +1660,8 @@ def build_gui(hidden=False, boot_send=True):
         if not str(c.get("shutdown_secret", "")).strip():
             messagebox.showerror("缺少配置", "请先填写「密钥」，发送端和接收端必须填相同内容。")
             return
-        if kind == "watch" and _target_mac_of(c) is None and not _peer_ip_of(c):
-            messagebox.showerror("缺少配置", "发送端(A)需要填写「目标 MAC」= 接收端(B)的网卡 MAC（模块二），或填写「对方 IP」兜底。")
+        if kind == "watch" and _shutdown_mac_of(c) is None and not _peer_ip_of(c):
+            messagebox.showerror("缺少配置", "发送端(A)需要填写「联动目标 MAC(B)」（关机联动模块）= 接收端(B)的网卡 MAC，或填写「对方 IP」兜底。")
             return
         if is_admin():
             ok, msg = install_shutdown_service(kind)
@@ -1589,8 +1694,8 @@ def build_gui(hidden=False, boot_send=True):
     def on_test_connect():
         persist()
         c = load_config()
-        if _target_mac_of(c) is None and not _peer_ip_of(c):
-            messagebox.showerror("缺少配置", "请先填写「目标 MAC」（模块二）= 接收端(B)的网卡 MAC，或填写「对方 IP」，再测试连通。")
+        if _shutdown_mac_of(c) is None and not _peer_ip_of(c):
+            messagebox.showerror("缺少配置", "请先填写「联动目标 MAC(B)」（关机联动模块）= 接收端(B) 的网卡 MAC，或填写「对方 IP」，再测试连通。")
             return
         if not str(c.get("shutdown_secret", "")).strip():
             messagebox.showerror("缺少配置", "请先填写「密钥」（发送端和接收端必须一致）。")
@@ -1629,7 +1734,7 @@ def build_gui(hidden=False, boot_send=True):
     ttk.Entry(box, textvariable=v_secs, width=6)\
         .grid(row=1, column=1, padx=(4, 2), pady=(4, 0), sticky="w")
     ttk.Label(box, text="秒后发送").grid(row=1, column=2, sticky="w", pady=(4, 0))
-    ttk.Label(box, text="目标 MAC").grid(row=2, column=0, sticky="w", pady=2)
+    ttk.Label(box, text="WOL 目标 MAC").grid(row=2, column=0, sticky="w", pady=2)
     ttk.Entry(box, textvariable=v_mac, width=24).grid(row=2, column=1, sticky="w", pady=2)
     ttk.Label(box, text="广播地址").grid(row=3, column=0, sticky="w", pady=2)
     ttk.Entry(box, textvariable=v_ip, width=24).grid(row=3, column=1, sticky="w", pady=2)
@@ -1639,7 +1744,7 @@ def build_gui(hidden=False, boot_send=True):
     ttk.Button(box, text="开机", command=on_send, width=10)\
         .grid(row=2, column=2, rowspan=3, sticky="nsew", padx=(14, 0), pady=2)
 
-    for var in (v_mac, v_ip, v_port, v_secs, v_speer, v_sport, v_ssecret, v_sdelay):
+    for var in (v_mac, v_ip, v_port, v_secs, v_smac, v_speer, v_sport, v_ssecret, v_sdelay):
         var.trace_add("write", lambda *a: persist())
 
     # 模块 3：启用关机联动
@@ -1649,18 +1754,21 @@ def build_gui(hidden=False, boot_send=True):
     ttk.Checkbutton(sbox, text="启用关机联动", variable=v_slink, command=persist)\
         .grid(row=0, column=0, columnspan=4, sticky="w")
 
-    ttk.Label(sbox, text="对方 IP(可选)").grid(row=1, column=0, sticky="w", pady=2)
-    ttk.Entry(sbox, textvariable=v_speer, width=16).grid(row=1, column=1, padx=(2, 8), pady=2)
+    ttk.Label(sbox, text="联动目标 MAC(B)").grid(row=1, column=0, sticky="w", pady=2)
+    ttk.Entry(sbox, textvariable=v_smac, width=18).grid(row=1, column=1, padx=(2, 8), pady=2, sticky="w")
     ttk.Label(sbox, text="端口").grid(row=1, column=2, sticky="w")
     ttk.Entry(sbox, textvariable=v_sport, width=6).grid(row=1, column=3, sticky="w", pady=2)
 
-    ttk.Label(sbox, text="密钥").grid(row=2, column=0, sticky="w", pady=2)
-    ttk.Entry(sbox, textvariable=v_ssecret, width=16, show="*").grid(row=2, column=1, padx=(2, 8), pady=2)
+    ttk.Label(sbox, text="对方 IP(可选)").grid(row=2, column=0, sticky="w", pady=2)
+    ttk.Entry(sbox, textvariable=v_speer, width=18).grid(row=2, column=1, padx=(2, 8), pady=2, sticky="w")
     ttk.Label(sbox, text="延时(秒)").grid(row=2, column=2, sticky="w")
     ttk.Entry(sbox, textvariable=v_sdelay, width=6).grid(row=2, column=3, sticky="w", pady=2)
 
+    ttk.Label(sbox, text="密钥").grid(row=3, column=0, sticky="w", pady=2)
+    ttk.Entry(sbox, textvariable=v_ssecret, width=18, show="*").grid(row=3, column=1, padx=(2, 8), pady=2, sticky="w")
+
     sbtns = ttk.Frame(sbox)
-    sbtns.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+    sbtns.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(6, 0))
     ttk.Button(sbtns, text="本机是发送端(A)：关机时通知对方",
                command=lambda: on_install_shutdown("watch"))\
         .grid(row=0, column=0, padx=(0, 4), sticky="ew")
@@ -1674,15 +1782,15 @@ def build_gui(hidden=False, boot_send=True):
 
     # 底部：左侧角色/说明，右侧「关机」按钮（位置 2）
     sbottom = ttk.Frame(sbox)
-    sbottom.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+    sbottom.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(4, 0))
     sbottom.columnconfigure(0, weight=1)
     sleft = ttk.Frame(sbottom)
     sleft.grid(row=0, column=0, sticky="w")
     ttk.Label(sleft, textvariable=role, foreground="#0a6")\
         .grid(row=0, column=0, sticky="w")
     ttk.Label(sleft,
-              text="A(先关机那台)用上方「目标 MAC」定位 B（按 MAC 广播，IP 变了也能用；对方 IP 可选仅作兜底）；B 只填端口/密钥/延时；两端密钥和端口必须一致",
-              foreground="#888", wraplength=400, justify="left")\
+              text="「WOL 目标 MAC」→ 唤醒用；「联动目标 MAC(B)」→ 关机联动用（两个字段独立，均为接收端 B 的网卡 MAC）；联动按 MAC 广播，IP 变了也能用，对方 IP 仅兜底；B 只填端口/密钥/延时；两端密钥和端口必须一致",
+              foreground="#888", wraplength=430, justify="left")\
         .grid(row=1, column=0, sticky="w", pady=(2, 0))
     ttk.Button(sbottom, text="关机", command=on_shutdown_peer, width=10)\
         .grid(row=0, column=1, sticky="nsew", padx=(14, 0))
@@ -1712,6 +1820,17 @@ def build_gui(hidden=False, boot_send=True):
         except Exception:
             pass
 
+    def on_root_unmap(event):
+        """点窗口「最小化」(-) 时直接收起到系统托盘（不在任务栏留图标）；
+        仅当托盘可用时拦截，托盘不可用则保留任务栏最小化，避免窗口找不回来。"""
+        if event.widget is not root or tray_icon is None:
+            return
+        try:
+            if root.state() == "iconic":
+                root.after(0, hide_to_tray)
+        except Exception:
+            pass
+
     def quit_app():
         persist()
         # 退出程序 = 彻底退出：若联动后台服务在运行也一并停止，释放 exe 文件占用
@@ -1738,7 +1857,7 @@ def build_gui(hidden=False, boot_send=True):
                 "检测到联动关机后台服务正在运行：" + "、".join(running) + "\n\n"
                 "退出程序将同时停止这些后台服务（否则程序文件仍被占用、无法替换 exe），"
                 "联动关机暂时失效。\n"
-                "下次重启系统会自动恢复，或重新打开本程序并点击对应角色按钮恢复。\n\n"
+                "下次重启系统会自动恢复；或重新打开本程序，启动时会自动请求管理员权限把服务拉起。\n\n"
                 "是否继续退出？",
             ):
                 return
@@ -1790,8 +1909,9 @@ def build_gui(hidden=False, boot_send=True):
     tray_icon = start_tray(root, show_window, on_send, quit_app)
 
     if tray_icon is not None:
-        # 点窗口 × 时隐藏到托盘（程序继续在托盘运行），退出请用托盘菜单
+        # 点窗口 × 或最小化(-) 都隐藏到托盘（程序继续在托盘运行），退出请用托盘菜单
         root.protocol("WM_DELETE_WINDOW", hide_to_tray)
+        root.bind("<Unmap>", on_root_unmap, add="+")
     else:
         root.protocol("WM_DELETE_WINDOW", quit_app)
 
@@ -1799,10 +1919,13 @@ def build_gui(hidden=False, boot_send=True):
         if tray_icon is None:
             # 托盘不可用时退回显示主窗口，避免程序"看不见"
             show_window()
-        elif boot_send:
-            status.set("开机自启：已隐藏到托盘，正在按配置发送 WOL…")
         else:
-            status.set("已在托盘运行（登录自启）")
+            # 系统启动/登录自启：确保窗口不显示，只留在系统托盘
+            hide_to_tray()
+            if boot_send:
+                status.set("开机自启：已隐藏到托盘，正在按配置发送 WOL…")
+            else:
+                status.set("已在托盘运行（登录自启）")
 
         if boot_send:
             def _boot_send():
@@ -1816,6 +1939,7 @@ def build_gui(hidden=False, boot_send=True):
     start_session_watcher()
 
     root.after(200, refresh_role)
+    root.after(350, auto_resume_services)
     root.after(300, sync_autostart_state)
     root.mainloop()
 
@@ -1873,6 +1997,10 @@ def main():
         return
     if "--stop-shutdown-services" in args:
         ok, msg = stop_shutdown_services()
+        log(msg)
+        return
+    if "--start-shutdown-services" in args:
+        ok, msg = start_shutdown_services()
         log(msg)
         return
     if "--tray" in args:
